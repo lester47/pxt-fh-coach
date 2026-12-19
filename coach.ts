@@ -414,7 +414,7 @@ namespace fhCoach {
     /**
      * 設定準備與結果的信心門檻（%）
      */
-    //% block="正手教練 設定信心門檻 準備 $ready \% 結果 $result \%"
+    //% block="正手教練 設定信心門檻 準備 $ready 結果 $result"
     //% ready.min=0 ready.max=100 ready.defl=80 result.min=0 result.max=100 result.defl=80
     export function setThresholds(ready: number, result: number) {
         準備信心門檻 = ready
