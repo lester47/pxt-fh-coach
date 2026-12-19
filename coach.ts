@@ -161,9 +161,10 @@ namespace fhCoach {
     function 讀取窗長(): number {
         if (typeof ml.getModelBlob !== "function") return 0
         const b = ml.getModelBlob()
-        if (!b || b.length < 8) return 0
-        const 週期 = b.getNumber(NumberFormat.UInt16LE, 4)
-        const 筆數 = b.getNumber(NumberFormat.UInt16LE, 6)
+        // 模型標頭：magic(u32) header_size(u16) samples_period(u16) samples_length(u16)
+        if (!b || b.length < 10) return 0
+        const 週期 = b.getNumber(NumberFormat.UInt16LE, 6)
+        const 筆數 = b.getNumber(NumberFormat.UInt16LE, 8)
         return 週期 * 筆數
     }
 
