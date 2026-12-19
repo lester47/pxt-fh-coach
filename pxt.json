@@ -1,6 +1,6 @@
 {
     "name": "fh-coach",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "匹克球正手揮拍智慧教練：依 CreateAI 模型標籤 0～6 自動對應，A 開始連續練習（倒數→監聽→冷卻→下一輪）、A+B 結束，Radio 87 送 11～16",
     "dependencies": {
         "core": "*",

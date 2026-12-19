@@ -2,3 +2,4 @@
 fhCoach.setDiagnostics(true)
 fhCoach.setResultThreshold(80)
 fhCoach.setCooldown(1200)
+fhCoach.setListenTime(2000)
