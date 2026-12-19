@@ -1,6 +1,6 @@
 /**
  * ==============================================================
- * pxt-fh-coach：匹克球正手揮拍智慧教練（手腕發送端）擴充 v1.2
+ * pxt-fh-coach：匹克球揮拍智慧教練（手腕發送端）擴充 v1.3
  * ==============================================================
  *
  * 用法：在 CreateAI 訓練好模型 →「在 MakeCode 中編輯」→ 擴充 → 貼上本 repo 網址
@@ -14,19 +14,38 @@
  * 操作：A 開始整段練習、A+B 隨時結束。
  * 每一輪：3、2、1 各 1000ms → 監聽（預設＝模型錄音長度，例如 1.5 秒模型就聽 1.5 秒）→ 判定一次、廣播一次
  *        → 冷卻 1200ms（顯示結果）→ 自動進入下一輪 3、2、1。
- * 通訊：Radio group 87，只送 11～16，不送 10／FH_READY。
+ * 動作：用「設定動作」積木選擇（預設正手抽球）。廣播 = 動作編號×10 + 結果：
+ *   1 正手抽球 FH(11～16)  2 反手抽球 BH(21～26)  3 下手發球 SV(31～36)
+ *   4 正手丁克 FD(41～46)  5 反手丁克 BD(51～56)
+ * 通訊：Radio group 87，只送 x1～x6，不送 x0（READY）。
  * 診斷：手腕端 USB（115200）輸出 DIAG 行，與接收端正式事件無關。
  */
 
-//% color=#16a34a icon="\uf0e7" block="正手教練"
+/**
+ * 練習動作（與接收端、網頁的動作編號相同）
+ */
+enum CoachAction {
+    //% block="正手抽球"
+    ForehandDrive = 1,
+    //% block="反手抽球"
+    BackhandDrive = 2,
+    //% block="下手發球"
+    Serve = 3,
+    //% block="正手丁克"
+    ForehandDink = 4,
+    //% block="反手丁克"
+    BackhandDink = 5
+}
+
+//% color=#16a34a icon="\uf0e7" block="匹克球教練"
 namespace fhCoach {
 
     // ==========================================================
     // 一、集中參數（實際採用值；可用積木在「當開機時」修改）
     // ==========================================================
 
-    const 版本 = "pxt-fh-coach v1.2"
-    let 動作編號 = 1            // 正手抽球，廣播 = 1×10 + 分類
+    const 版本 = "pxt-fh-coach v1.3"
+    let 動作編號 = 1            // 1 正手抽球（預設）～5 反手丁克，廣播 = 動作編號×10 + 結果
     let 無線電群組 = 87
     let 發射功率 = 7
     let 倒數每段時間 = 1000
@@ -374,9 +393,28 @@ namespace fhCoach {
     // ==========================================================
 
     /**
+     * 設定要練習的動作（決定廣播代碼十位數；模型標籤規則不變）
+     */
+    //% block="匹克球教練 設定動作 $action"
+    //% action.defl=CoachAction.ForehandDrive
+    //% weight=100
+    export function setAction(action: CoachAction) {
+        if (action >= 1 && action <= 5) 動作編號 = action
+        診斷("ACTION," + 動作編號)
+    }
+
+    /**
+     * 目前設定的動作編號（1～5）
+     */
+    //% block="匹克球教練 目前動作編號"
+    export function actionNumber(): number {
+        return 動作編號
+    }
+
+    /**
      * 設定無線電群組（預設 87，接收端必須相同）
      */
-    //% block="正手教練 設定無線電群組 $group"
+    //% block="匹克球教練 設定無線電群組 $group"
     //% group.min=0 group.max=255 group.defl=87
     export function setRadioGroup(group: number) {
         無線電群組 = group
@@ -386,7 +424,7 @@ namespace fhCoach {
     /**
      * 設定結果信心門檻（%），低於此值的判斷不採計
      */
-    //% block="正手教練 設定結果信心門檻 $result"
+    //% block="匹克球教練 設定結果信心門檻 $result"
     //% result.min=0 result.max=100 result.defl=80
     export function setResultThreshold(result: number) {
         結果信心門檻 = result
@@ -395,7 +433,7 @@ namespace fhCoach {
     /**
      * 手動設定每輪監聽時間（毫秒）；不設定時自動等於模型錄音長度
      */
-    //% block="正手教練 設定監聽時間 $ms 毫秒"
+    //% block="匹克球教練 設定監聽時間 $ms 毫秒"
     //% ms.min=500 ms.max=10000 ms.defl=2000
     export function setListenTime(ms: number) {
         揮拍監聽時間 = Math.min(監聽時間上限, Math.max(監聽時間下限, ms))
@@ -405,7 +443,7 @@ namespace fhCoach {
     /**
      * 設定每輪回報後的冷卻時間（毫秒），冷卻結束自動進入下一輪倒數
      */
-    //% block="正手教練 設定冷卻時間 $ms 毫秒"
+    //% block="匹克球教練 設定冷卻時間 $ms 毫秒"
     //% ms.min=0 ms.max=10000 ms.defl=1200
     export function setCooldown(ms: number) {
         冷卻時間 = Math.max(0, ms)
@@ -422,7 +460,7 @@ namespace fhCoach {
     /**
      * 開啟或關閉手腕端 USB 診斷輸出
      */
-    //% block="正手教練 診斷輸出 $on"
+    //% block="匹克球教練 診斷輸出 $on"
     //% on.shadow="toggleOnOff" on.defl=true
     export function setDiagnostics(on: boolean) {
         啟用診斷輸出 = on
@@ -471,7 +509,7 @@ namespace fhCoach {
             確保初始化()
             if (!已輸出開機) {
                 已輸出開機 = true
-                診斷("BOOT," + 版本 + ",group=" + 無線電群組 +
+                診斷("BOOT," + 版本 + ",action=" + 動作編號 + ",group=" + 無線電群組 +
                     ",countMs=" + 倒數每段時間 + ",listenMs=" + 揮拍監聽時間 +
                     ",cooldownMs=" + 冷卻時間 + ",resultThr=" + 結果信心門檻 +
                     ",minHits=" + 最少揮拍證據次數)
