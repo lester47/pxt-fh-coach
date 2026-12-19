@@ -1,6 +1,6 @@
 /**
  * ==============================================================
- * pxt-fh-coach：匹克球正手揮拍智慧教練（手腕發送端）擴充 v1.0
+ * pxt-fh-coach：匹克球正手揮拍智慧教練（手腕發送端）擴充 v1.1
  * ==============================================================
  *
  * 用法：在 CreateAI 訓練好模型 →「在 MakeCode 中編輯」→ 擴充 → 貼上本 repo 網址
@@ -8,11 +8,12 @@
  *
  * 模型類別依「標籤開頭數字」自動對應（不依事件 ID、順序或中文名稱）：
  *   0 預備動作  1 正確  2 動作太小  3 方向錯誤  4 手腕亂甩  5 收拍不完整  6 其他
- * 例：「0預備動作」「1.正手正確」「2太小」都可以。0～6 每個數字必須剛好一類。
+ * 例：「0預備動作」「1.正手正確」「2太小」都可以。1～5 必須各剛好一類；
+ * 0、6 可省略（建議保留），有的話也不能重複。
  *
  * 操作：A 開始整段練習、A+B 隨時結束。
- * 每一輪：預備連續 2000ms → 3、2、1 各 1000ms → 監聽 2000ms → 判定一次、廣播一次
- *        → 顯示結果 1200ms → 回到等待準備。
+ * 每一輪：3、2、1 各 1000ms → 監聽 2000ms → 判定一次、廣播一次
+ *        → 冷卻 1200ms（顯示結果）→ 自動進入下一輪 3、2、1。
  * 通訊：Radio group 87，只送 11～16，不送 10／FH_READY。
  * 診斷：手腕端 USB（115200）輸出 DIAG 行，與接收端正式事件無關。
  */
@@ -24,17 +25,14 @@ namespace fhCoach {
     // 一、集中參數（實際採用值；可用積木在「當開機時」修改）
     // ==========================================================
 
-    const 版本 = "pxt-fh-coach v1.0"
+    const 版本 = "pxt-fh-coach v1.1"
     let 動作編號 = 1            // 正手抽球，廣播 = 1×10 + 分類
     let 無線電群組 = 87
     let 發射功率 = 7
-    let 準備確認時間 = 2000
     let 倒數每段時間 = 1000
     let 揮拍監聽時間 = 2000
-    let 結果顯示時間 = 1200
-    let 準備信心門檻 = 80
+    let 冷卻時間 = 1200          // 回報後顯示結果並休息，之後自動下一輪
     let 結果信心門檻 = 80
-    let 推論逾時時間 = 600
     let 最少揮拍證據次數 = 2
     let 後段起點 = 1000
     let 前段權重 = 1
@@ -66,8 +64,8 @@ namespace fhCoach {
     // ==========================================================
 
     const 狀態_停止 = 0
-    const 狀態_等待準備 = 1
-    const 狀態_確認準備 = 2
+    const 狀態_準備下一輪 = 1   // 已開始練習，等主循環開始下一輪倒數
+    const 狀態_冷卻 = 2
     const 狀態_倒數 = 3
     const 狀態_監聽 = 4
     const 狀態_結算 = 5
@@ -79,13 +77,7 @@ namespace fhCoach {
     let 回合編號 = 0
     let 狀態進入時間 = 0
 
-    let 準備開始時間 = -1
-    let 最後推論時間 = -1
-    let 最後推論是預備 = false
-    let 需要先離開準備 = false
-
     let 監聽開始時間 = 0
-    let 本輪曾離開準備 = false
     // 索引 0～6 為角色；7 = Unknown；8 = 信心不足
     let 證據分數: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
     let 證據次數: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -137,9 +129,11 @@ namespace fhCoach {
             角色事件[n] = ev
             if (ev.eventValue < 32) 事件角色[ev.eventValue] = n
         }
-        for (let r = 0; r <= 6; r++) {
+        for (let r = 角色_正確; r <= 角色_收拍; r++) {
             if (!角色事件[r]) 錯誤 += "missing_role:" + r + ";"
         }
+        if (!角色事件[角色_預備]) 診斷("WARN_NO_READY_CLASS")
+        if (!角色事件[角色_其他]) 診斷("WARN_NO_OTHER_CLASS")
         模型窗長 = 讀取窗長()
         診斷("MODEL_WINDOW_MS," + 模型窗長)
         if (模型窗長 > 0 && 模型窗長 != 揮拍監聽時間) {
@@ -185,13 +179,6 @@ namespace fhCoach {
             證據信心總和[i] = 0
         }
         監聽推論總數 = 0
-        本輪曾離開準備 = false
-    }
-
-    function 重設準備計時(原因: string) {
-        if (準備開始時間 >= 0) 診斷("READY_RESET," + 原因)
-        準備開始時間 = -1
-        if (狀態 == 狀態_確認準備) 進入狀態(狀態_等待準備)
     }
 
     function 處理推論(事件值: number) {
@@ -199,35 +186,13 @@ namespace fhCoach {
         const 現在 = input.runningTime()
         const 角色 = 取得角色(事件值)
         const 信心 = 角色信心(角色)
-        const 有效預備 = 角色 == 角色_預備 && 信心 >= 準備信心門檻
-        最後推論時間 = 現在
-        最後推論是預備 = 有效預備
 
         if (狀態 != 狀態_停止) {
             診斷("INF," + 回合編號 + "," + 狀態 + "," + 角色 + "," + 信心)
         }
 
-        if (狀態 == 狀態_等待準備 || 狀態 == 狀態_確認準備) {
-            if (現在 < 狀態進入時間) return
-            if (需要先離開準備) {
-                if (!有效預備) {
-                    需要先離開準備 = false
-                    診斷("READY_LEFT")
-                }
-                return
-            }
-            if (有效預備) {
-                if (準備開始時間 < 0) {
-                    準備開始時間 = 現在
-                    進入狀態(狀態_確認準備)
-                    診斷("READY_START," + 信心)
-                }
-            } else {
-                重設準備計時("role" + 角色)
-            }
-        } else if (狀態 == 狀態_監聽) {
+        if (狀態 == 狀態_監聽) {
             if (現在 < 監聽開始時間) return
-            if (!有效預備) 本輪曾離開準備 = true
             監聽推論總數 += 1
             const 權重 = (現在 - 監聽開始時間 >= 後段起點) ? 後段權重 : 前段權重
             if (角色 == 角色_未知) {
@@ -239,8 +204,6 @@ namespace fhCoach {
             } else {
                 證據次數[格_信心不足] += 1
             }
-        } else if (狀態 == 狀態_顯示結果) {
-            if (!有效預備) 本輪曾離開準備 = true
         }
     }
 
@@ -271,7 +234,7 @@ namespace fhCoach {
         else if (證據分數[最佳] == 0) 原因 = "no_swing_evidence"
         else if (證據次數[最佳] < 最少揮拍證據次數) 原因 = "too_few_hits"
         else if (比較(最佳, 次佳) == 0) 原因 = "tie"
-        else if (證據分數[角色_其他] > 證據分數[最佳]) 原因 = "other_dominates"
+        else if (角色事件[角色_其他] && 證據分數[角色_其他] > 證據分數[最佳]) 原因 = "other_dominates"
         else {
             原因 = "ok"
             結果 = 最佳      // 角色 1～5 = 結果 1～5
@@ -290,8 +253,6 @@ namespace fhCoach {
 
     function 顯示狀態圖示() {
         if (狀態 == 狀態_停止) basic.showIcon(IconNames.Asleep, 0)
-        else if (狀態 == 狀態_等待準備) basic.showIcon(IconNames.SmallSquare, 0)
-        else if (狀態 == 狀態_確認準備) basic.showIcon(IconNames.SmallDiamond, 0)
     }
 
     function 顯示模型錯誤() {
@@ -389,13 +350,12 @@ namespace fhCoach {
         診斷("SEND," + 回合編號 + "," + 代碼)
         顯示結果(結果)
 
-        if (!可中斷等待(結果顯示時間, 階段)) return
-
-        需要先離開準備 = !本輪曾離開準備
-        if (需要先離開準備) 診斷("NEED_LEAVE_READY")
-        準備開始時間 = -1
+        狀態 = 狀態_冷卻
+        狀態進入時間 = input.runningTime()
+        if (!可中斷等待(冷卻時間, 階段)) return
         清除本輪證據()
-        進入狀態(狀態_等待準備)
+        狀態 = 狀態_準備下一輪
+        狀態進入時間 = input.runningTime()
     }
 
     // ==========================================================
@@ -413,12 +373,28 @@ namespace fhCoach {
     }
 
     /**
-     * 設定準備與結果的信心門檻（%）
+     * 設定結果信心門檻（%），低於此值的判斷不採計
      */
-    //% block="正手教練 設定信心門檻 準備 $ready 結果 $result"
-    //% ready.min=0 ready.max=100 ready.defl=80 result.min=0 result.max=100 result.defl=80
+    //% block="正手教練 設定結果信心門檻 $result"
+    //% result.min=0 result.max=100 result.defl=80
+    export function setResultThreshold(result: number) {
+        結果信心門檻 = result
+    }
+
+    /**
+     * 設定每輪回報後的冷卻時間（毫秒），冷卻結束自動進入下一輪倒數
+     */
+    //% block="正手教練 設定冷卻時間 $ms 毫秒"
+    //% ms.min=0 ms.max=10000 ms.defl=1200
+    export function setCooldown(ms: number) {
+        冷卻時間 = Math.max(0, ms)
+    }
+
+    /**
+     * 舊版相容：準備門檻已不使用（v1.1 不再確認預備姿勢）
+     */
+    //% deprecated=1 blockHidden=1
     export function setThresholds(ready: number, result: number) {
-        準備信心門檻 = ready
         結果信心門檻 = result
     }
 
@@ -442,10 +418,9 @@ namespace fhCoach {
         }
         if (狀態 != 狀態_停止 || input.buttonIsPressed(Button.B)) return
         工作階段 += 1
-        準備開始時間 = -1
-        需要先離開準備 = false
         清除本輪證據()
-        進入狀態(狀態_等待準備)
+        狀態 = 狀態_準備下一輪
+        狀態進入時間 = input.runningTime()
         診斷("START,session=" + 工作階段)
     })
 
@@ -453,8 +428,6 @@ namespace fhCoach {
         if (狀態 == 狀態_模型錯誤) return
         const 原狀態 = 狀態
         工作階段 += 1
-        準備開始時間 = -1
-        需要先離開準備 = false
         清除本輪證據()
         進入狀態(狀態_停止)
         診斷("STOP,from=" + 原狀態 + ",session=" + 工作階段)
@@ -477,22 +450,14 @@ namespace fhCoach {
             確保初始化()
             if (!已輸出開機) {
                 已輸出開機 = true
-                診斷("BOOT," + 版本 + ",group=" + 無線電群組 + ",readyMs=" + 準備確認時間 +
+                診斷("BOOT," + 版本 + ",group=" + 無線電群組 +
                     ",countMs=" + 倒數每段時間 + ",listenMs=" + 揮拍監聽時間 +
-                    ",readyThr=" + 準備信心門檻 + ",resultThr=" + 結果信心門檻 +
+                    ",cooldownMs=" + 冷卻時間 + ",resultThr=" + 結果信心門檻 +
                     ",minHits=" + 最少揮拍證據次數)
             }
         }
-        if (狀態 == 狀態_確認準備) {
-            const 現在 = input.runningTime()
-            if (最後推論時間 < 0 || 現在 - 最後推論時間 > 推論逾時時間) {
-                重設準備計時("timeout")
-            } else if (準備開始時間 >= 0 && 最後推論是預備 &&
-                現在 - 準備開始時間 >= 準備確認時間) {
-                診斷("READY_OK," + (現在 - 準備開始時間))
-                準備開始時間 = -1
-                執行一輪(工作階段)
-            }
+        if (狀態 == 狀態_準備下一輪 && 模型可用) {
+            執行一輪(工作階段)
         }
         basic.pause(等待切片)
     })
