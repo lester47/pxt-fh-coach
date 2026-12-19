@@ -1,0 +1,21 @@
+{
+    "name": "fh-coach",
+    "version": "1.0.0",
+    "description": "匹克球正手揮拍智慧教練：依 CreateAI 模型標籤 0～6 自動對應，A 開始、A+B 結束，Radio 87 送 11～16",
+    "dependencies": {
+        "core": "*",
+        "radio": "*",
+        "machine-learning": "github:microbit-foundation/pxt-microbit-ml#v1.0.16"
+    },
+    "files": [
+        "README.md",
+        "coach.ts"
+    ],
+    "testFiles": [
+        "test.ts"
+    ],
+    "supportedTargets": [
+        "microbit"
+    ],
+    "preferredEditor": "tsprj"
+}
