@@ -1,6 +1,6 @@
 /**
  * ==============================================================
- * pxt-fh-coach：匹克球揮拍智慧教練（手腕發送端）擴充 v1.4
+ * pxt-fh-coach：匹克球揮拍智慧教練（手腕發送端）擴充 v1.5
  * ==============================================================
  *
  * 用法：在 CreateAI 訓練好模型 →「在 MakeCode 中編輯」→ 擴充 → 貼上本 repo 網址
@@ -22,6 +22,10 @@
  *   4 正手丁克 FD(41～46)  5 反手丁克 BD(51～56)
  * 通訊：Radio group 87，只送 x1～x6，不送 x0（READY）。
  * 診斷：手腕端 USB（115200）輸出 DIAG 行，與接收端正式事件無關。
+ * 無線診斷（v1.5）：結果數字送出後，再用 buffer 封包把 BOOT／SWING／WIN／DECIDE／STOP
+ *        的重點無線送給接收端 v1.1，接收端轉成 DIAG 行給網頁「診斷紀錄」面板。
+ *        舊接收端 v1.0 沒有 buffer 處理，會直接忽略這些封包，結果代碼照常運作。
+ *        每輪約 3～8 個封包、間隔 30ms，在冷卻期間送完；可用積木切換 關閉／摘要／完整。
  */
 
 /**
@@ -40,6 +44,18 @@ enum CoachAction {
     BackhandDink = 5
 }
 
+/**
+ * 無線診斷內容
+ */
+enum CoachRadioDiag {
+    //% block="關閉"
+    Off = 0,
+    //% block="摘要（每輪 SWING＋DECIDE）"
+    Summary = 1,
+    //% block="完整（再加每次推論 WIN）"
+    Full = 2
+}
+
 //% color=#16a34a icon="\uf0e7" block="匹克球教練"
 namespace fhCoach {
 
@@ -47,7 +63,8 @@ namespace fhCoach {
     // 一、集中參數（實際採用值；可用積木在「當開機時」修改）
     // ==========================================================
 
-    const 版本 = "pxt-fh-coach v1.4"
+    const 版本 = "pxt-fh-coach v1.5"
+    const 版本碼 = 15            // 無線診斷 BOOT 封包用
     let 動作編號 = 1            // 1 正手抽球（預設）～5 反手丁克，廣播 = 動作編號×10 + 結果
     let 無線電群組 = 87
     let 發射功率 = 7
@@ -66,6 +83,7 @@ namespace fhCoach {
     let 完整窗門檻 = 85           // %：推論窗內含揮拍能量的比例 ≥ 此值才採計
     const 等待切片 = 20
     let 啟用診斷輸出 = true
+    let 無線診斷等級 = 2          // 0 關閉、1 摘要、2 完整（預設）
 
     // ==========================================================
     // 二、角色（依標籤開頭數字）
@@ -134,6 +152,131 @@ namespace fhCoach {
         if (啟用診斷輸出) {
             serial.writeLine("DIAG," + input.runningTime() + "," + 文字)
         }
+    }
+
+    // ---- 無線診斷（buffer 封包，每包最多 19 位元組）----
+    // 0xD1 BOOT/START、0xD2 SWING、0xD3 WIN（每包最多 3 筆）、0xD4 DECIDE、0xD5 STOP
+    const 無線佇列上限 = 24
+    const 無線間隔 = 30
+    let 無線佇列: Buffer[] = []
+    const 原因名稱 = ["ok", "ok_partial", "no_inference", "no_swing", "no_full_window",
+        "no_swing_evidence", "too_few_hits", "tie", "other_dominates"]
+
+    function 夾(v: number, 下: number, 上: number): number {
+        return Math.max(下, Math.min(上, v))
+    }
+
+    function 排入無線(b: Buffer) {
+        if (無線佇列.length < 無線佇列上限) 無線佇列.push(b)
+    }
+
+    function 無線開機封包() {
+        if (無線診斷等級 <= 0) return
+        const b = pins.createBuffer(19)
+        b[0] = 0xD1
+        b[1] = 版本碼
+        b[2] = 動作編號
+        b[3] = 工作階段 & 0xFF
+        b[4] = !已初始化 ? 0 : (模型可用 ? 1 : 2)
+        b.setNumber(NumberFormat.UInt16LE, 5, 夾(模型窗長, 0, 65535))
+        b.setNumber(NumberFormat.UInt16LE, 7, 夾(揮拍監聽時間, 0, 65535))
+        b.setNumber(NumberFormat.UInt16LE, 9, 夾(監聽延長時間, 0, 65535))
+        b.setNumber(NumberFormat.UInt16LE, 11, 夾(揮拍門檻, 0, 65535))
+        b[13] = 夾(完整窗門檻, 0, 255)
+        b[14] = 夾(結果信心門檻, 0, 255)
+        b.setNumber(NumberFormat.UInt16LE, 15, 夾(冷卻時間, 0, 65535))
+        b[17] = 夾(無線電群組, 0, 255)
+        b[18] = 無線診斷等級
+        排入無線(b)
+    }
+
+    function 無線停止封包() {
+        if (無線診斷等級 <= 0) return
+        const b = pins.createBuffer(4)
+        b[0] = 0xD5
+        b.setNumber(NumberFormat.UInt16LE, 1, 回合編號 & 0xFFFF)
+        b[3] = 工作階段 & 0xFF
+        排入無線(b)
+    }
+
+    // 判定時先暫存，結果數字送出後才排入佇列（結果永遠先送）
+    let 待送揮拍: Buffer = null
+    let 待送判定: Buffer = null
+    let 待送推論: Buffer[] = []
+    let 推論包: Buffer = null
+    let 推論包筆數 = 0
+
+    function 暫存揮拍(有揮拍: boolean, 窗長: number) {
+        const b = pins.createBuffer(14)
+        b[0] = 0xD2
+        b.setNumber(NumberFormat.UInt16LE, 1, 回合編號 & 0xFFFF)
+        b[3] = 有揮拍 ? 1 : 0
+        b.setNumber(NumberFormat.Int16LE, 4, 夾(揮拍開始 - 監聽開始時間, -32768, 32767))
+        b.setNumber(NumberFormat.Int16LE, 6, 夾(揮拍結束 - 監聽開始時間, -32768, 32767))
+        b.setNumber(NumberFormat.UInt16LE, 8, 夾(揮拍峰值, 0, 65535))
+        b.setNumber(NumberFormat.UInt16LE, 10, 夾(窗長, 0, 65535))
+        b.setNumber(NumberFormat.UInt16LE, 12, 夾(揮拍門檻, 0, 65535))
+        待送揮拍 = b
+    }
+
+    function 暫存推論(序: number, 相對時間: number, 角色: number, 信心: number, 涵蓋: number, 採計: boolean) {
+        if (無線診斷等級 < 2) return
+        if (!推論包 || 推論包筆數 >= 3) {
+            推論包 = pins.createBuffer(4 + 15)
+            推論包[0] = 0xD3
+            推論包.setNumber(NumberFormat.UInt16LE, 1, 回合編號 & 0xFFFF)
+            推論包[3] = 序 & 0xFF
+            推論包筆數 = 0
+            待送推論.push(推論包)
+        }
+        const o = 4 + 推論包筆數 * 5
+        推論包.setNumber(NumberFormat.Int16LE, o, 夾(相對時間, -32768, 32767))
+        推論包.setNumber(NumberFormat.Int8LE, o + 2, 夾(角色, -128, 127))
+        推論包.setNumber(NumberFormat.Int8LE, o + 3, 夾(信心, -128, 127))
+        推論包[o + 4] = 夾(涵蓋, 0, 127) | (採計 ? 0x80 : 0)
+        推論包筆數 += 1
+    }
+
+    function 暫存判定(最佳: number, 次佳: number, 採計數: number, 最佳涵蓋: number, 原因: string, 結果: number) {
+        const b = pins.createBuffer(19)
+        b[0] = 0xD4
+        b.setNumber(NumberFormat.UInt16LE, 1, 回合編號 & 0xFFFF)
+        b[3] = 夾(動作編號 * 10 + 結果, 0, 255)
+        b[4] = Math.max(0, 原因名稱.indexOf(原因))
+        b.setNumber(NumberFormat.Int8LE, 5, 最佳)
+        b.setNumber(NumberFormat.UInt16LE, 6, 最佳 >= 0 ? 夾(證據分數[最佳], 0, 65535) : 0)
+        b.setNumber(NumberFormat.Int8LE, 8, 次佳)
+        b.setNumber(NumberFormat.UInt16LE, 9, 次佳 >= 0 ? 夾(證據分數[次佳], 0, 65535) : 0)
+        b.setNumber(NumberFormat.UInt16LE, 11, 夾(證據分數[角色_其他], 0, 65535))
+        b[13] = 夾(證據次數[角色_預備], 0, 255)
+        b[14] = 夾(證據次數[格_UNKNOWN], 0, 255)
+        b[15] = 夾(證據次數[格_信心不足], 0, 255)
+        b[16] = 夾(採計數, 0, 255)
+        b[17] = 夾(監聽推論總數, 0, 255)
+        b[18] = 夾(最佳涵蓋, 0, 255)
+        待送判定 = b
+    }
+
+    function 清除待送() {
+        待送揮拍 = null
+        待送判定 = null
+        待送推論 = []
+        推論包 = null
+        推論包筆數 = 0
+    }
+
+    // 結果數字送出之後呼叫：依序排入 DECIDE、SWING、WIN
+    function 送出本輪無線診斷() {
+        if (無線診斷等級 > 0) {
+            if (待送判定) 排入無線(待送判定)
+            if (待送揮拍) 排入無線(待送揮拍)
+            if (無線診斷等級 >= 2 && 待送推論.length > 0) {
+                // 最後一包可能不滿 3 筆：裁掉沒用到的位元組（Buffer.slice 的第二個參數是長度）
+                if (推論包 && 推論包筆數 < 3) 待送推論[待送推論.length - 1] = 推論包.slice(0, 4 + 推論包筆數 * 5)
+                for (const b of 待送推論) 排入無線(b)
+            }
+        }
+        清除待送()
     }
 
     // ==========================================================
@@ -352,6 +495,8 @@ namespace fhCoach {
         let 採計數 = 0
         let 最佳涵蓋 = 0
         let 涵蓋: number[] = []
+        清除待送()
+        暫存揮拍(有揮拍, 窗長)
         if (有揮拍) {
             診斷("SWING," + 回合編號 + ",start=" + (揮拍開始 - 監聽開始時間) +
                 ",end=" + (揮拍結束 - 監聽開始時間) + ",dur=" + (揮拍結束 - 揮拍開始) +
@@ -368,6 +513,7 @@ namespace fhCoach {
                 const 信心 = 推論信心[i]
                 診斷("WIN," + 回合編號 + "," + (推論時間[i] - 監聽開始時間) + "," + 角色 + "," +
                     信心 + ",cov=" + 涵蓋[i] + (採計 ? ",use" : ",skip"))
+                暫存推論(i, 推論時間[i] - 監聽開始時間, 角色, 信心, 涵蓋[i], 採計)
                 if (!採計) continue
                 採計數 += 1
                 if (角色 == 角色_未知) {
@@ -413,6 +559,7 @@ namespace fhCoach {
             ",unknown=" + 證據次數[格_UNKNOWN] + ",low=" + 證據次數[格_信心不足] +
             ",used=" + 採計數 + ",n=" + 監聽推論總數 + ",bestcov=" + 最佳涵蓋 +
             ",reason=" + 原因 + ",result=" + 結果)
+        暫存判定(最佳, 次佳, 採計數, 最佳涵蓋, 原因, 結果)
         return 結果
     }
 
@@ -518,6 +665,7 @@ namespace fhCoach {
         const 代碼 = 動作編號 * 10 + 結果
         radio.sendNumber(代碼)
         診斷("SEND," + 回合編號 + "," + 代碼)
+        送出本輪無線診斷()
         顯示結果(結果)
 
         狀態 = 狀態_冷卻
@@ -636,6 +784,16 @@ namespace fhCoach {
         啟用診斷輸出 = on
     }
 
+    /**
+     * 無線傳送診斷給接收端 v1.1（網頁「診斷紀錄」面板顯示）。預設「完整」。
+     * 舊接收端 v1.0 會忽略這些封包；想完全不送就選「關閉」。
+     */
+    //% block="匹克球教練 無線傳送診斷 $level"
+    //% level.defl=CoachRadioDiag.Full
+    export function setRadioDiagnostics(level: CoachRadioDiag) {
+        無線診斷等級 = Math.max(0, Math.min(2, level))
+    }
+
     // ==========================================================
     // 十、按鍵、推論事件與主循環（擴充載入即自動啟動）
     // ==========================================================
@@ -651,6 +809,7 @@ namespace fhCoach {
         狀態 = 狀態_準備下一輪
         狀態進入時間 = input.runningTime()
         診斷("START,session=" + 工作階段)
+        無線開機封包()
     })
 
     input.onButtonPressed(Button.AB, function () {
@@ -660,6 +819,7 @@ namespace fhCoach {
         清除本輪證據()
         進入狀態(狀態_停止)
         診斷("STOP,from=" + 原狀態 + ",session=" + 工作階段)
+        無線停止封包()
     })
 
     const 推論來源: number = MlRunnerIds.MlRunnerInference
@@ -681,6 +841,19 @@ namespace fhCoach {
         }
     })
 
+    // 無線診斷佇列：一次送一包、間隔 30ms（不佔用主流程的冷卻計時）
+    control.inBackground(function () {
+        while (true) {
+            if (無線佇列.length > 0) {
+                const b = 無線佇列.shift()
+                if (無線診斷等級 > 0) radio.sendBuffer(b)
+                basic.pause(無線間隔)
+            } else {
+                basic.pause(等待切片)
+            }
+        }
+    })
+
     let 已輸出開機 = false
     basic.forever(function () {
         if (!已初始化) {
@@ -692,7 +865,8 @@ namespace fhCoach {
                     ",window=" + 模型窗長 + ",extraMs=" + 監聽延長時間 +
                     ",swingMg=" + 揮拍門檻 + ",fullPct=" + 完整窗門檻 +
                     ",cooldownMs=" + 冷卻時間 + ",resultThr=" + 結果信心門檻 +
-                    ",minHits=" + 最少揮拍證據次數)
+                    ",minHits=" + 最少揮拍證據次數 + ",radioDiag=" + 無線診斷等級)
+                無線開機封包()
             }
         }
         if (狀態 == 狀態_準備下一輪 && 模型可用) {
